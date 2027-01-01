@@ -459,6 +459,15 @@ function AboutSection() {
         </div>
         <div className="flex items-center gap-3 text-xs text-muted-foreground">
           <a
+            href="https://github.com/rxliuli/ai-feed-filter"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 hover:text-foreground transition-colors"
+          >
+            GitHub
+            <ExternalLinkIcon className="h-3 w-3" />
+          </a>
+          <a
             href="https://store.rxliuli.com/extensions/twitter-filter"
             target="_blank"
             rel="noopener noreferrer"
