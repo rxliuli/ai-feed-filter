@@ -41,6 +41,43 @@ export interface SubmitSignalsBatchInput {
 export const BRIDGE_PING_EVENT = 'twitter-filter:bridge-ping'
 export const BRIDGE_READY_EVENT = 'twitter-filter:bridge-ready'
 
+/**
+ * Wait for ISOLATED-world `bridge.content.ts` to announce readiness.
+ * Checks `settled` immediately after the synchronous initial ping so no
+ * 50ms `setInterval` is leaked when the bridge registered its listener first.
+ */
+export function waitForBridge(timeoutMs = 5000): Promise<void> {
+  return new Promise((resolve) => {
+    let settled = false
+    let pingTimer: ReturnType<typeof setInterval> | null = null
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null
+
+    const done = () => {
+      if (settled) return
+      settled = true
+      window.removeEventListener(BRIDGE_READY_EVENT, done)
+      if (pingTimer !== null) {
+        clearInterval(pingTimer)
+        pingTimer = null
+      }
+      if (timeoutTimer !== null) {
+        clearTimeout(timeoutTimer)
+        timeoutTimer = null
+      }
+      resolve()
+    }
+
+    window.addEventListener(BRIDGE_READY_EVENT, done, { once: true })
+    // Ping immediately in case bridge.content.ts already initialized before us
+    window.dispatchEvent(new CustomEvent(BRIDGE_PING_EVENT))
+    if (settled) return
+    pingTimer = setInterval(() => {
+      window.dispatchEvent(new CustomEvent(BRIDGE_PING_EVENT))
+    }, 50)
+    timeoutTimer = setTimeout(done, timeoutMs)
+  })
+}
+
 export const eventMessager = defineCustomEventMessaging<{
   /** MAIN world → ISOLATED world bridge: legacy x.com IDB migration */
   isLegacyMigrated(): boolean

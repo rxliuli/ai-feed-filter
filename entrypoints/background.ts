@@ -348,15 +348,16 @@ export default defineBackground(() => {
   messager.onMessage('getInitData', async ({ data }) => {
     const platform = data ?? 'x'
     await ensureMigrated()
-    const [rules, stats, globalEnabled, platformEnabled, aiConfig] = await Promise.all([
+    const [rules, stats, globalEnabled, platformEnabled, aiConfig, legacyMigrated] = await Promise.all([
       getActiveRulesForContentScript(platform),
       getStats(),
       getFilterEnabled(),
       isPlatformEnabled(platform),
       getAiContentConfig(),
+      isLegacyMigrated(),
     ])
     maybeRunPeriodicCleanup()
-    return { rules, stats, enabled: globalEnabled && platformEnabled, aiConfig }
+    return { rules, stats, enabled: globalEnabled && platformEnabled, aiConfig, legacyMigrated }
   })
 
   messager.onMessage('getMergedRules', async ({ data }) => {

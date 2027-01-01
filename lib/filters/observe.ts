@@ -9,10 +9,16 @@ export interface ObserveOptions {
    * Set to `false` on light-DOM-only pages (like x.com) to eliminate periodic TreeWalker scans.
    */
   shadowDom?: boolean
+  /**
+   * Flush matched elements synchronously at the end of each `MutationObserver` microtask
+   * instead of deferring to `requestAnimationFrame`. Eliminates 1-frame flash when a host
+   * framework (e.g. React / TanStack Virtual) commits DOM insertions inside or after rAF.
+   */
+  flushSync?: boolean
 }
 
 export function observe(root: Element, selector: string, options: ObserveOptions): () => void {
-  const { onMatch, onUnmatch, shadowDom = true } = options
+  const { onMatch, onUnmatch, shadowDom = true, flushSync = false } = options
 
   const ast = parse(selector)
   validateSelector(ast)
@@ -58,7 +64,7 @@ export function observe(root: Element, selector: string, options: ObserveOptions
 
   function schedule(el: Element) {
     pending.push(el)
-    if (rafId === null) {
+    if (!flushSync && rafId === null) {
       rafId = requestAnimationFrame(flush)
     }
   }
@@ -123,6 +129,9 @@ export function observe(root: Element, selector: string, options: ObserveOptions
           checkElement(mutation.target)
         }
       }
+    }
+    if (flushSync && pending.length > 0) {
+      flush()
     }
   }
 

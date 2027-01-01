@@ -8,7 +8,7 @@ import {
   type SaveRecentSamplesInput,
 } from '@/lib/message'
 import { feedItemToSample, type AskAiSample } from '@/lib/ask-ai/samples'
-import { BRIDGE_PING_EVENT, BRIDGE_READY_EVENT, eventMessager } from '@/lib/event-message'
+import { eventMessager, waitForBridge } from '@/lib/event-message'
 import {
   compileRules,
   evaluateFeedItemCondition,
@@ -81,30 +81,11 @@ export function createIsolatedTransport(): SiteTransport {
   }
 }
 
-/** CustomEvent bridge transport for MAIN-world Vista content scripts (YouTube, Bluesky) */
+/** CustomEvent bridge transport for MAIN-world Vista content scripts (YouTube, Bluesky, Substack) */
 export function createEventBridgeTransport(): SiteTransport {
   return {
-    waitReady: () =>
-      new Promise<void>((resolve) => {
-        let settled = false
-        let pingTimer: ReturnType<typeof setInterval> | null = null
-        let timeoutTimer: ReturnType<typeof setTimeout> | null = null
-        const done = () => {
-          if (settled) return
-          settled = true
-          window.removeEventListener(BRIDGE_READY_EVENT, done)
-          if (pingTimer) clearInterval(pingTimer)
-          if (timeoutTimer) clearTimeout(timeoutTimer)
-          resolve()
-        }
-        window.addEventListener(BRIDGE_READY_EVENT, done, { once: true })
-        window.dispatchEvent(new CustomEvent(BRIDGE_PING_EVENT))
-        pingTimer = setInterval(() => {
-          window.dispatchEvent(new CustomEvent(BRIDGE_PING_EVENT))
-        }, 50)
-        // Safety fallback so we never hang if bridge announced earlier or fails
-        timeoutTimer = setTimeout(done, 1500)
-      }),
+    // Safety fallback timeout so we never hang if bridge announced earlier or fails
+    waitReady: () => waitForBridge(1500),
     getInitData: (platform) => eventMessager.sendMessage('getInitData', platform),
     getMergedRules: (platform) => eventMessager.sendMessage('getMergedRules', platform),
     getFilterEnabled: (platform) => eventMessager.sendMessage('getFilterEnabled', platform),

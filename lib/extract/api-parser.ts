@@ -5,6 +5,9 @@ import { debug } from '@/lib/debug'
 /** Partial tweet data extracted from API responses (no DOM element) */
 export type ApiTweetData = Omit<TweetData, 'element'>
 
+export const SSR_GRAPHQL_STREAM_EVENT = 'x-web:graphql-request-stream'
+export const SSR_GRAPHQL_STREAM_SELECTOR = 'script[data-graphql-request-stream]'
+
 /**
  * Parse Twitter GraphQL API response JSON and extract tweet data.
  * Twitter uses nested structures — this handles common timeline endpoints.
@@ -17,6 +20,29 @@ export function parseTimelineResponse(json: unknown): ApiTweetData[] {
     // Silently ignore parse errors — API shape may vary
   }
   return results
+}
+
+/**
+ * Parse X's new Relay SSR inline GraphQL stream payload (`x-web:graphql-request-stream`
+ * CustomEvent `detail` or `<script type="application/json" data-graphql-request-stream>`
+ * textContent). Accepts either a raw JSON string or a pre-parsed object/array; ignores
+ * `null` end-of-stream sentinels and malformed JSON safely.
+ */
+export function parseGraphqlStreamPayload(payload: unknown): ApiTweetData[] {
+  if (!payload) return []
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim()
+    if (!trimmed) return []
+    try {
+      return parseTimelineResponse(JSON.parse(trimmed))
+    } catch {
+      return []
+    }
+  }
+  if (typeof payload === 'object') {
+    return parseTimelineResponse(payload)
+  }
+  return []
 }
 
 /** Recursively walk the response looking for tweet_results objects */

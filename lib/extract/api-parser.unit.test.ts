@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { parseTimelineResponse, type ApiTweetData } from './api-parser'
+import { parseGraphqlStreamPayload, parseTimelineResponse, type ApiTweetData } from './api-parser'
 import { evaluateCondition, matchRules } from '@/lib/rules/engine'
 import type { FilterRule } from '@/lib/rules/types'
 import type { TweetData } from './types'
@@ -814,5 +814,158 @@ describe('X new Relay GraphQL schema (api.x.com/graphql)', () => {
     expect(parsed!.quotedTweet?.quotedTweet?.tweetId).toBe('2125374669024833745')
     expect(parsed!.quotedTweet?.quotedTweet?.username).toBe('imjustnewatai')
     expect(parsed!.quotedTweet?.quotedTweet?.text).toBe('OPENAI & ANTHROPIC rumors')
+  })
+
+  it('parses x-web:graphql-request-stream JSON string chunks, pre-parsed objects, and ignores null/malformed payloads', () => {
+    const streamBatch = [
+      {
+        kind: 0,
+        requestId: 3,
+        key: '4JZY_uKkLE8UD637ceBc-A{}',
+        name: 'TweetDetail',
+      },
+      {
+        kind: 1,
+        requestId: 3,
+        key: '4JZY_uKkLE8UD637ceBc-A{}',
+        result: {
+          kind: 0,
+          value: {
+            data: {
+              threaded_conversation_with_injections_v2: {
+                instructions: [
+                  {
+                    entries: [
+                      {
+                        content: {
+                          itemContent: {
+                            tweet_results: {
+                              result: {
+                                __typename: 'Tweet',
+                                rest_id: '2138637288787861806',
+                                core: {
+                                  user_results: {
+                                    result: {
+                                      __typename: 'User',
+                                      rest_id: '121908437',
+                                      core: { name: '图拉鼎', screen_name: 'tualatrix' },
+                                      avatar: { image_url: 'https://pbs.twimg.com/focal.jpg' },
+                                      relationship_counts: { followers: 115056, following: 1486 },
+                                      verification: { is_blue_verified: true },
+                                    },
+                                  },
+                                },
+                                details: { full_text: 'Token 多的真用不完' },
+                              },
+                            },
+                          },
+                        },
+                      },
+                      {
+                        content: {
+                          items: [
+                            {
+                              item: {
+                                itemContent: {
+                                  tweet_results: {
+                                    result: {
+                                      __typename: 'Tweet',
+                                      rest_id: '2138810175037562996',
+                                      core: {
+                                        user_results: {
+                                          result: {
+                                            __typename: 'User',
+                                            rest_id: '9001',
+                                            core: { name: 'C L', screen_name: 'Smateur' },
+                                            avatar: { image_url: 'https://pbs.twimg.com/reply.jpg' },
+                                            relationship_counts: { followers: 200, following: 100 },
+                                            verification: { is_blue_verified: true },
+                                          },
+                                        },
+                                      },
+                                      details: { full_text: 'Blue verified reply' },
+                                      reply_to_results: { rest_id: '2138637288787861806' },
+                                    },
+                                  },
+                                },
+                              },
+                            },
+                          ],
+                        },
+                      },
+                      {
+                        content: {
+                          items: [
+                            {
+                              item: {
+                                itemContent: {
+                                  promotedMetadata: { impressionId: 'ssr-ad-1' },
+                                  tweet_results: {
+                                    result: {
+                                      __typename: 'Tweet',
+                                      rest_id: '2134033169045475463',
+                                      core: {
+                                        user_results: {
+                                          result: {
+                                            __typename: 'User',
+                                            rest_id: '9002',
+                                            core: { name: 'IBKR', screen_name: 'IBKR' },
+                                            avatar: { image_url: 'https://pbs.twimg.com/ad.jpg' },
+                                            verification: { is_blue_verified: false, verified_type: 'Business' },
+                                          },
+                                        },
+                                      },
+                                      details: { full_text: 'Promoted ad in thread' },
+                                    },
+                                  },
+                                },
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+    ]
+
+    const fromJsonString = parseGraphqlStreamPayload(JSON.stringify(streamBatch))
+    expect(fromJsonString).toHaveLength(3)
+    expect(fromJsonString[0]).toMatchObject({
+      tweetId: '2138637288787861806',
+      username: 'tualatrix',
+      isBlueVerified: true,
+      isReply: false,
+      isPromoted: false,
+      followerCount: 115056,
+    })
+    expect(fromJsonString[1]).toMatchObject({
+      tweetId: '2138810175037562996',
+      username: 'Smateur',
+      isBlueVerified: true,
+      isReply: true,
+      isPromoted: false,
+    })
+    expect(fromJsonString[2]).toMatchObject({
+      tweetId: '2134033169045475463',
+      username: 'IBKR',
+      isReply: false,
+      isPromoted: true,
+      isVerified: true,
+    })
+
+    // Pre-parsed object/array also works
+    expect(parseGraphqlStreamPayload(streamBatch)).toHaveLength(3)
+
+    // Null end-of-stream sentinel, empty string, and malformed JSON return [] safely
+    expect(parseGraphqlStreamPayload(null)).toEqual([])
+    expect(parseGraphqlStreamPayload('')).toEqual([])
+    expect(parseGraphqlStreamPayload('   ')).toEqual([])
+    expect(parseGraphqlStreamPayload('{malformed json')).toEqual([])
   })
 })

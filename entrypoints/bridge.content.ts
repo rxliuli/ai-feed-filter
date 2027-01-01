@@ -1,5 +1,7 @@
-import { messager } from '@/lib/message'
+import { messager, type InitData } from '@/lib/message'
 import { BRIDGE_PING_EVENT, BRIDGE_READY_EVENT, eventMessager } from '@/lib/event-message'
+import { detectPlatformFromUrl } from '@/lib/ask-ai/samples'
+import type { PlatformId } from '@/lib/sites/types'
 import { registerMuteWordToastListener } from '@/lib/ui/mute-word-toast'
 
 export default defineContentScript({
@@ -11,15 +13,39 @@ export default defineContentScript({
     const stopMuteWordToast = registerMuteWordToastListener()
     ctx.onInvalidated(stopMuteWordToast)
 
+    // Kick off initial background SW wakeup + InitData read immediately at document_start
+    // in parallel with MAIN-world content script initialization to minimize cold-start latency.
+    const initialPlatform = detectPlatformFromUrl(location.href)
+    let prefetchedInitData: { platform: PlatformId; promise: Promise<InitData> } | null = initialPlatform
+      ? {
+          platform: initialPlatform,
+          promise: messager.sendMessage('getInitData', initialPlatform),
+        }
+      : null
+    prefetchedInitData?.promise.catch(() => {
+      prefetchedInitData = null
+    })
+
     // Legacy x.com IDB migration (read-only snapshot from MAIN world → background)
     eventMessager.onMessage('isLegacyMigrated', () => messager.sendMessage('isLegacyMigrated', undefined))
-    eventMessager.onMessage('importLegacyData', ({ data }) => messager.sendMessage('importLegacyData', data))
+    eventMessager.onMessage('importLegacyData', ({ data }) => {
+      prefetchedInitData = null
+      return messager.sendMessage('importLegacyData', data)
+    })
     eventMessager.onMessage('importLegacySignalCacheChunk', ({ data }) =>
       messager.sendMessage('importLegacySignalCacheChunk', data),
     )
 
     // Extension-origin DB & settings RPCs (MAIN world → background)
-    eventMessager.onMessage('getInitData', ({ data }) => messager.sendMessage('getInitData', data ?? 'x'))
+    eventMessager.onMessage('getInitData', ({ data }) => {
+      const target = data ?? 'x'
+      if (prefetchedInitData && prefetchedInitData.platform === target) {
+        const pending = prefetchedInitData.promise
+        prefetchedInitData = null
+        return pending.catch(() => messager.sendMessage('getInitData', target))
+      }
+      return messager.sendMessage('getInitData', target)
+    })
     eventMessager.onMessage('getMergedRules', ({ data }) => messager.sendMessage('getMergedRules', data ?? 'x'))
     eventMessager.onMessage('getFilterEnabled', ({ data }) => messager.sendMessage('getFilterEnabled', data ?? 'x'))
     eventMessager.onMessage('incrementSiteStats', ({ data }) => messager.sendMessage('incrementSiteStats', data))
@@ -62,6 +88,7 @@ export default defineContentScript({
 
     // Broadcast from background → MAIN world when rules or settings change
     messager.onMessage('dataChanged', ({ data }) => {
+      prefetchedInitData = null
       eventMessager.sendMessage('dataChanged', data).catch(() => {})
     })
     messager.onMessage('getLivePageSamples', () => eventMessager.sendMessage('getLivePageSamples', undefined))

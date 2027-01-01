@@ -106,6 +106,32 @@ describe('observe', () => {
       expect(cb).toHaveBeenCalledTimes(1)
       expect(cb.mock.calls[0]![0]).toHaveLength(5)
     })
+
+    it('should flush dynamically added elements in the MutationObserver microtask before rAF when flushSync is true', async () => {
+      const events: string[] = []
+      cleanup = observe(container, 'article', {
+        shadowDom: false,
+        flushSync: true,
+        onMatch: (els) => {
+          events.push(`match:${els.length}`)
+        },
+      })
+
+      requestAnimationFrame(() => {
+        events.push('raf')
+      })
+
+      const a1 = document.createElement('article')
+      const a2 = document.createElement('article')
+      container.append(a1, a2)
+
+      // Flush microtask queue without waiting for rAF
+      await Promise.resolve()
+      expect(events).toEqual(['match:2'])
+
+      await waitForObserver()
+      expect(events).toEqual(['match:2', 'raf'])
+    })
   })
 
   describe('combinators', () => {

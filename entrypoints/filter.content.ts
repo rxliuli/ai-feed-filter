@@ -2,12 +2,18 @@ import { Vista, interceptFetch, interceptXHR } from '@rxliuli/vista'
 import { observe } from '@/lib/filters'
 import { TWEET_ARTICLE } from '@/lib/extract/selectors'
 import { TweetDataCache, extractTweetFromDOM, findQuoteCardElements } from '@/lib/extract/tweet'
+import { hasReactFiber } from '@/lib/extract/relay-store'
 import type { TweetData } from '@/lib/extract/types'
-import { parseTimelineResponse } from '@/lib/extract/api-parser'
+import {
+  SSR_GRAPHQL_STREAM_EVENT,
+  SSR_GRAPHQL_STREAM_SELECTOR,
+  parseGraphqlStreamPayload,
+  parseTimelineResponse,
+} from '@/lib/extract/api-parser'
 import { getTwitterAccountInfo } from '@/lib/extract/twitter-account'
 import { compileRules, evaluateCondition, matchCompiledRules, type CompiledRule } from '@/lib/rules/engine'
 import { getRuleFields } from '@/lib/rules/expr'
-import { BRIDGE_PING_EVENT, BRIDGE_READY_EVENT, eventMessager } from '@/lib/event-message'
+import { eventMessager, waitForBridge } from '@/lib/event-message'
 import { filterValidLegacySignals, readLegacyIdbSnapshot } from '@/lib/legacy-reader'
 import type { FilterRule } from '@/lib/rules/types'
 import type { PublicPath } from 'wxt/browser'
@@ -23,6 +29,7 @@ import {
   ACTION_ATTR,
   AI_DOM_STYLES,
   AI_MODE_ATTR,
+  PREHYDRATE_LABEL_ATTR,
   PREVIEW_ATTR,
   QUOTE_CARD_ATTR,
   TWEET_ROOT_ATTR,
@@ -61,11 +68,16 @@ export default defineContentScript({
     let stateVersion = 0
     const processedArticleState = new WeakMap<
       Element,
-      { tweetId: string; version: number; hadApiData: boolean; quoteId: string }
+      { tweetId: string; version: number; hadApiData: boolean; quoteId: string; deferredBanner: boolean }
     >()
     let filterEnabled = true
+    let initialized = false
+    let ssrStreamSeen = false
+    let ssrHydrationSettled = false
+    let forceMaterializeBanners = false
     let currentUserId: string | undefined
     let stopObserve: (() => void) | null = null
+    let stopRootWaitObserver: (() => void) | null = null
 
     function trackLiveTweet(tweetId: string, entry: { el: Element; sample: AskAiSample }) {
       if (liveTweetsById.has(tweetId)) {
@@ -308,13 +320,42 @@ export default defineContentScript({
           // Re-process visible tweets that were skipped due to missing API data.
           // AI classification is gated by viewportAiGate (IntersectionObserver + lookahead)
           // so offscreen prefetched GraphQL tweets do not burn daily quota.
-          processVisible()
+          if (initialized) {
+            processVisible()
+          }
         }
       } catch (err) {
         debug.warn('Failed to parse GraphQL response:', err)
       }
     })
     vista.intercept()
+
+    // --- 1b. New X Relay SSR inline GraphQL stream (`x-web:graphql-request-stream`) ---
+    function ingestSsrGraphqlStream(payload: unknown, source: string) {
+      ssrStreamSeen = true
+      const tweets = parseGraphqlStreamPayload(payload)
+      if (tweets.length === 0) return
+      if (debug.enabled) {
+        debug.ns('api')(
+          `Ingested ${tweets.length} SSR stream tweets (${source}):`,
+          tweets.map((t) => getRuleFields(t)),
+        )
+      }
+      cache.addAll(tweets)
+      if (initialized) {
+        processVisible()
+      }
+    }
+
+    const handleSsrGraphqlStreamEvent = (event: Event) => {
+      ingestSsrGraphqlStream((event as CustomEvent).detail, SSR_GRAPHQL_STREAM_EVENT)
+    }
+    document.addEventListener(SSR_GRAPHQL_STREAM_EVENT, handleSsrGraphqlStreamEvent)
+
+    // Fallback scan for any inline stream <script> tags already parsed before content script ran
+    for (const scriptEl of document.querySelectorAll(SSR_GRAPHQL_STREAM_SELECTOR)) {
+      ingestSsrGraphqlStream(scriptEl.textContent, SSR_GRAPHQL_STREAM_SELECTOR)
+    }
 
     // --- 2. Legacy read-only migration + load rules, settings, stats ---
     function reportAccountInfo() {
@@ -334,42 +375,17 @@ export default defineContentScript({
       }
     }
 
-    function waitForBridge(timeoutMs = 5000): Promise<void> {
-      return new Promise((resolve) => {
-        let settled = false
-        let pingTimer: ReturnType<typeof setInterval> | null = null
-        let timeoutTimer: ReturnType<typeof setTimeout> | null = null
-
-        const done = () => {
-          if (settled) return
-          settled = true
-          window.removeEventListener(BRIDGE_READY_EVENT, done)
-          if (pingTimer) clearInterval(pingTimer)
-          if (timeoutTimer) clearTimeout(timeoutTimer)
-          resolve()
-        }
-
-        window.addEventListener(BRIDGE_READY_EVENT, done, { once: true })
-        // Ping immediately in case bridge.content.ts already initialized before us
-        window.dispatchEvent(new CustomEvent(BRIDGE_PING_EVENT))
-        pingTimer = setInterval(() => {
-          window.dispatchEvent(new CustomEvent(BRIDGE_PING_EVENT))
-        }, 50)
-        timeoutTimer = setTimeout(done, timeoutMs)
-      })
-    }
-
     const init = async () => {
       await waitForBridge()
 
-      // One-time strictly read-only migration from legacy x.com IndexedDB → extension-origin IDB.
-      // Core data (rules, kv, block-logs) is imported first so filtering starts immediately;
-      // potentially large signal-cache (e.g. 20k+ entries) is filtered for non-expired entries
-      // and streamed in chunks in the background.
+      // Single-roundtrip fast path: `getInitData` returns `legacyMigrated` alongside rules & settings
+      // (and hits bridge.content.ts's document_start prefetch). Only run legacy x.com IDB migration
+      // on the very first load when `legacyMigrated === false`.
+      let initData = await eventMessager.sendMessage('getInitData', undefined)
       let pendingSignalCacheChunks: ReturnType<typeof filterValidLegacySignals> = []
-      try {
-        const migrated = await eventMessager.sendMessage('isLegacyMigrated', undefined)
-        if (!migrated) {
+
+      if (initData.legacyMigrated === false) {
+        try {
           const snapshot = await readLegacyIdbSnapshot()
           if (snapshot) {
             pendingSignalCacheChunks = filterValidLegacySignals(snapshot.signalCache)
@@ -379,22 +395,23 @@ export default defineContentScript({
               blockLogs: snapshot.blockLogs,
               signalCache: [],
             })
+            initData = await eventMessager.sendMessage('getInitData', undefined)
           } else {
-            // Persist migrated flag even for fresh installs so indexedDB.databases() is never probed again
-            await eventMessager.sendMessage('importLegacyData', null)
+            // Fresh install with no legacy x.com IDB: persist migrated flag asynchronously without blocking startup
+            eventMessager.sendMessage('importLegacyData', null).catch(() => {})
           }
+        } catch (err) {
+          debug.warn('Legacy IDB migration check failed:', err)
         }
-      } catch (err) {
-        debug.warn('Legacy IDB migration check failed:', err)
       }
 
-      const initData = await eventMessager.sendMessage('getInitData', undefined)
       setCompiledRules(initData.rules)
       filterEnabled = initData.enabled
       aiConfig = initData.aiConfig
       aiPausedReason = null
       aiBackoffUntil = 0
       currentUserId = getCurrentUserId()
+      initialized = true
 
       // Stream non-expired legacy signal-cache entries in chunks of 2000 without blocking startup
       if (pendingSignalCacheChunks.length > 0) {
@@ -464,15 +481,46 @@ export default defineContentScript({
     // Session-level whitelist: users who were Undo'd won't be re-blocked until page refresh
     const blockWhitelist = new Set<string>()
 
+    function areAllLiveArticlesHydrated(): boolean {
+      const articles = document.querySelectorAll(TWEET_ARTICLE)
+      if (articles.length === 0) return false
+      for (const art of articles) {
+        if (art.parentElement?.closest('article')) continue
+        if (art.getAttribute('data-testid') === 'tweet') continue
+        if (!hasReactFiber(art)) return false
+      }
+      return true
+    }
+
+    function shouldDeferBannerDom(enclosingArticle?: Element): boolean {
+      if (!ssrStreamSeen || ssrHydrationSettled || forceMaterializeBanners || !enclosingArticle) return false
+      if (enclosingArticle.getAttribute('data-testid') === 'tweet') return false
+      if (!hasReactFiber(enclosingArticle)) return true
+      if (areAllLiveArticlesHydrated()) {
+        ssrHydrationSettled = true
+        return false
+      }
+      return true
+    }
+
     function applyAction(
       el: Element,
       rule: FilterRule,
       user?: BlockToastUser,
       tweetId?: string,
       enclosingArticle?: Element,
+      deferBannerDom = false,
     ) {
       const article = el as HTMLElement
-      if (article.getAttribute(MARK_ATTR)) return // DOM-level dedup
+      const existingMark = article.getAttribute(MARK_ATTR)
+      if (existingMark) {
+        const canUpgradePrehydratedBanner =
+          existingMark === rule.id &&
+          rule.action === 'mark' &&
+          !deferBannerDom &&
+          article.hasAttribute(PREHYDRATE_LABEL_ATTR)
+        if (!canUpgradePrehydratedBanner) return // DOM-level dedup
+      }
 
       const resolved = rule.action
 
@@ -544,6 +592,7 @@ export default defineContentScript({
           badgeText: rule.name,
           username: user?.username ?? '',
           initialExpanded: tweetId ? ruleExpandedIds.has(tweetId) : false,
+          deferBannerDom,
           onToggleExpand: tweetId
             ? (expanded) => {
                 if (expanded) ruleExpandedIds.add(tweetId)
@@ -596,6 +645,10 @@ export default defineContentScript({
     let hydrationRetryAttempts = 0
     const MAX_HYDRATION_RETRIES = 10
 
+    let bannerUpgradeTimer: ReturnType<typeof setTimeout> | null = null
+    let bannerUpgradeAttempts = 0
+    const MAX_BANNER_UPGRADE_RETRIES = 25
+
     function scheduleHydrationRetry() {
       if (hydrationRetryTimer || hydrationRetryAttempts >= MAX_HYDRATION_RETRIES) return
       const delay = hydrationRetryAttempts === 0 ? 50 : 200
@@ -604,6 +657,18 @@ export default defineContentScript({
         hydrationRetryTimer = null
         processVisible()
       }, delay)
+    }
+
+    function scheduleBannerUpgradeRetry() {
+      if (bannerUpgradeTimer) return
+      bannerUpgradeAttempts++
+      if (bannerUpgradeAttempts > MAX_BANNER_UPGRADE_RETRIES) {
+        forceMaterializeBanners = true
+      }
+      bannerUpgradeTimer = setTimeout(() => {
+        bannerUpgradeTimer = null
+        processVisible()
+      }, 150)
     }
 
     function processVisible() {
@@ -687,6 +752,7 @@ export default defineContentScript({
         changed = true
       }
 
+      const deferBannerDom = shouldDeferBannerDom(enclosingArticle)
       const matchedRule = matchCompiledRules(compiled, tweetData)
       if (debug.enabled) {
         debug.ns('match')(
@@ -708,6 +774,7 @@ export default defineContentScript({
             : undefined,
           tweetData.tweetId,
           enclosingArticle,
+          deferBannerDom,
         )
         if (!filteredIds.has(tweetData.tweetId)) {
           filteredIds.add(tweetData.tweetId)
@@ -736,6 +803,7 @@ export default defineContentScript({
               username: tweetData.username,
               tweetText: tweetData.text,
               initialExpanded: aiExpandedIds.has(tweetData.tweetId),
+              deferBannerDom,
               onToggleExpand: (expanded) => {
                 if (expanded) aiExpandedIds.add(tweetData.tweetId)
                 else aiExpandedIds.delete(tweetData.tweetId)
@@ -791,6 +859,7 @@ export default defineContentScript({
       let changed = false
       let anyUnresolved = false
       let anyNewlyResolved = false
+      let anyPendingBannerUpgrade = false
       // Accounts newly seen this batch whose signal isn't cached yet — resolved in the
       // background after the (synchronous, DOM-perf-sensitive) loop below finishes.
       const toResolve: { accountId: string; screenName: string }[] = []
@@ -806,13 +875,16 @@ export default defineContentScript({
         const hadApiData = Boolean(tweetData.userId)
         const quoteId = tweetData.quotedTweet?.tweetId ?? ''
         const prev = processedArticleState.get(el)
+        const canUpgradeBanner = Boolean(prev?.deferredBanner && !shouldDeferBannerDom(el))
         if (
           prev &&
+          !canUpgradeBanner &&
           prev.tweetId === tweetData.tweetId &&
           prev.version === stateVersion &&
           prev.hadApiData === hadApiData &&
           prev.quoteId === quoteId
         ) {
+          if (prev.deferredBanner) anyPendingBannerUpgrade = true
           continue
         }
 
@@ -862,11 +934,18 @@ export default defineContentScript({
           currentQuote = currentQuote.quotedTweet
         }
 
+        const deferredBanner =
+          el.hasAttribute(PREHYDRATE_LABEL_ATTR) || Boolean(el.querySelector(`[${PREHYDRATE_LABEL_ATTR}]`))
+        if (deferredBanner) {
+          anyPendingBannerUpgrade = true
+        }
+
         processedArticleState.set(el, {
           tweetId: tweetData.tweetId,
           version: stateVersion,
           hadApiData,
           quoteId,
+          deferredBanner,
         })
       }
       if (anyNewlyResolved) {
@@ -874,6 +953,11 @@ export default defineContentScript({
       }
       if (anyUnresolved) {
         scheduleHydrationRetry()
+      }
+      if (anyPendingBannerUpgrade && !forceMaterializeBanners) {
+        scheduleBannerUpgradeRetry()
+      } else if (!anyPendingBannerUpgrade) {
+        bannerUpgradeAttempts = 0
       }
       if (changed) {
         scheduleSave()
@@ -886,14 +970,29 @@ export default defineContentScript({
     // --- 6. Start observing ---
     function startObserve() {
       if (stopObserve) stopObserve()
+      if (stopRootWaitObserver) {
+        stopRootWaitObserver()
+        stopRootWaitObserver = null
+      }
 
-      // Wait for documentElement to be available
       const root = document.documentElement
-      if (!root) return
+      if (!root) {
+        const mo = new MutationObserver(() => {
+          if (document.documentElement) {
+            mo.disconnect()
+            stopRootWaitObserver = null
+            startObserve()
+          }
+        })
+        mo.observe(document, { childList: true })
+        stopRootWaitObserver = () => mo.disconnect()
+        return
+      }
 
       stopObserve = observe(root, TWEET_ARTICLE, {
         onMatch: processTweets,
         shadowDom: false,
+        flushSync: true,
       })
     }
 
@@ -1035,12 +1134,19 @@ export default defineContentScript({
     // --- 10. Cleanup on context invalidation ---
     ctx.onInvalidated(() => {
       filterEnabled = false
+      initialized = false
+      document.removeEventListener(SSR_GRAPHQL_STREAM_EVENT, handleSsrGraphqlStreamEvent)
       vista.destroy()
+      if (stopRootWaitObserver) {
+        stopRootWaitObserver()
+        stopRootWaitObserver = null
+      }
       if (stopObserve) stopObserve()
       stopListening()
       cancelAll()
       if (signalFlushTimer) clearTimeout(signalFlushTimer)
       if (hydrationRetryTimer) clearTimeout(hydrationRetryTimer)
+      if (bannerUpgradeTimer) clearTimeout(bannerUpgradeTimer)
       aiBatchQueue.destroy()
       signalQueue.clear()
       viewportAiGate.destroy()

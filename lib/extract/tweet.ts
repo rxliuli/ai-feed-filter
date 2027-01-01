@@ -3,8 +3,58 @@ import type { ApiTweetData } from './api-parser'
 import { extractTweetFromRelay, getRelayArticleInfo } from './relay-store'
 import * as sel from './selectors'
 
+function hasRichUserMetrics(data: ApiTweetData): boolean {
+  return (
+    data.followerCount !== undefined ||
+    data.followingCount !== undefined ||
+    data.statusesCount !== undefined ||
+    data.accountCreatedAt !== undefined
+  )
+}
+
 /**
- * In-memory cache of tweet data populated by Vista API interceptor.
+ * Merge two parsed representations of the same tweet so sparse secondary fragments
+ * (e.g. `TweetDetail`'s trailing metadata `tweet_result_by_rest_id` or minimal L2
+ * quote fragments) never clobber rich relationship/count/reply fields already cached.
+ */
+function mergeApiTweetData(prev: ApiTweetData, next: ApiTweetData): ApiTweetData {
+  const prevRich = hasRichUserMetrics(prev)
+  const nextRich = hasRichUserMetrics(next)
+  const primary = prevRich && !nextRich ? prev : next
+  const fallback = primary === prev ? next : prev
+
+  return {
+    ...fallback,
+    ...primary,
+    text: primary.text.length >= fallback.text.length ? primary.text : fallback.text,
+    userId: primary.userId ?? fallback.userId,
+    avatarUrl: primary.avatarUrl ?? fallback.avatarUrl,
+    verifiedType: primary.verifiedType || fallback.verifiedType,
+    bio: primary.bio ?? fallback.bio,
+    location: primary.location ?? fallback.location,
+    userUrl: primary.userUrl ?? fallback.userUrl,
+    lang: primary.lang ?? fallback.lang,
+    followerCount: primary.followerCount ?? fallback.followerCount,
+    followingCount: primary.followingCount ?? fallback.followingCount,
+    statusesCount: primary.statusesCount ?? fallback.statusesCount,
+    accountCreatedAt: primary.accountCreatedAt ?? fallback.accountCreatedAt,
+    isReply: primary.isReply || fallback.isReply,
+    isPromoted: primary.isPromoted || fallback.isPromoted,
+    hasLinks: primary.hasLinks || fallback.hasLinks,
+    hasMedia: primary.hasMedia || fallback.hasMedia,
+    ...(primary.quotedTweet || fallback.quotedTweet
+      ? {
+          quotedTweet:
+            primary.quotedTweet && fallback.quotedTweet
+              ? mergeApiTweetData(fallback.quotedTweet, primary.quotedTweet)
+              : (primary.quotedTweet ?? fallback.quotedTweet),
+        }
+      : {}),
+  }
+}
+
+/**
+ * In-memory cache of tweet data populated by Vista API interceptor and SSR GraphQL stream.
  * Keyed by tweet ID for direct lookup.
  */
 export class TweetDataCache {
@@ -16,12 +66,18 @@ export class TweetDataCache {
     this.maxSize = maxSize
   }
 
-  /** Store parsed API data, evicting oldest entries if over capacity */
+  /** Store parsed API data, merging sparse fragments and evicting oldest entries if over capacity */
   addAll(tweets: ApiTweetData[]): void {
     for (const t of tweets) {
-      this.byTweetId.set(t.tweetId, t)
-      if (t.username) {
-        this.byUsername.set(t.username.toLowerCase(), t)
+      const existing = this.byTweetId.get(t.tweetId)
+      const merged = existing ? mergeApiTweetData(existing, t) : t
+      this.byTweetId.set(t.tweetId, merged)
+      if (merged.username) {
+        const unameKey = merged.username.toLowerCase()
+        const existingByUser = this.byUsername.get(unameKey)
+        if (!existingByUser || !hasRichUserMetrics(existingByUser) || hasRichUserMetrics(merged)) {
+          this.byUsername.set(unameKey, merged)
+        }
       }
     }
     // Evict oldest entries (Map preserves insertion order)
@@ -77,14 +133,16 @@ export function extractTweetFromDOM(articleEl: Element, cache: TweetDataCache): 
       ''
   }
 
-  // 3. New X Relay frontend: direct status anchor inside L0 (excluding nested quote `<article>` / cards)
+  // 3. New X Relay frontend: direct status anchor inside L0 (excluding nested quote `<article>` / cards).
+  // Accepts `/analytics`, `/quotes`, `/retweets`, `/likes` suffixes because SSR focal articles may omit
+  // the localized timestamp anchor until client hydration while already rendering engagement links.
   if (!href) {
     for (const link of contentRoot.querySelectorAll('a[href*="/status/"]')) {
       if (link.closest('article') !== contentRoot) continue
       const enclosingRoleLink = link.closest('div[role="link"]')
       if (enclosingRoleLink && contentRoot.contains(enclosingRoleLink)) continue
       const candidate = link.getAttribute('href') ?? ''
-      if (/\/status\/\d+(?:$|\?)/.test(candidate)) {
+      if (/\/status\/\d+(?:$|\?|\/(?:analytics|quotes|retweets|likes)(?:$|\?|\/))/.test(candidate)) {
         href = candidate
         break
       }
@@ -94,8 +152,26 @@ export function extractTweetFromDOM(articleEl: Element, cache: TweetDataCache): 
   const tweetIdMatch = href.match(/\/status\/(\d+)/)
   let tweetId = tweetIdMatch?.[1] ?? ''
 
-  // 4. New X Relay frontend focal tweet (direct `/status/...` load has no status link inside article):
-  // read the exact tweet ID from React fiber props
+  // 4. New X Relay frontend focal tweet before React hydration: ONLY the focal `<article>` on a
+  // `/<screen_name>/status/<id>` page lacks an ancestor `[data-href]`. Match its own author link
+  // against `location.pathname` so it resolves immediately from SSR stream cache before hydration.
+  if (!tweetId && !isClassic && !articleEl.closest('[data-href]') && typeof location !== 'undefined') {
+    const pathMatch = location.pathname.match(/^\/([A-Za-z0-9_]+)\/status\/(\d+)/)
+    if (pathMatch?.[1] && pathMatch[2]) {
+      const expectedAuthorHref = `/${pathMatch[1].toLowerCase()}`
+      for (const link of contentRoot.querySelectorAll('a[href]')) {
+        if (link.closest('article') !== contentRoot) continue
+        const enclosingRoleLink = link.closest('div[role="link"]')
+        if (enclosingRoleLink && contentRoot.contains(enclosingRoleLink)) continue
+        if ((link.getAttribute('href') ?? '').toLowerCase() === expectedAuthorHref) {
+          tweetId = pathMatch[2]
+          break
+        }
+      }
+    }
+  }
+
+  // 5. New X Relay frontend focal tweet fallback: read the exact tweet ID from React fiber props
   if (!tweetId) {
     tweetId =
       getRelayArticleInfo(contentRoot)?.tweetId ??

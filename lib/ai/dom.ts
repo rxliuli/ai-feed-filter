@@ -6,15 +6,30 @@ export const PREVIEW_ATTR = 'data-tf-rule-preview'
 export const AI_MODE_ATTR = 'data-tf-ai-mode'
 export const AI_TOPIC_ATTR = 'data-tf-ai-topic'
 export const AI_BANNER_ATTR = 'data-tf-ai-banner'
+export const PREHYDRATE_LABEL_ATTR = 'data-tf-prehydrate-label'
+export const PREHYDRATE_ACTION_ATTR = 'data-tf-prehydrate-action'
 export const QUOTE_CARD_ATTR = 'data-tf-quote-card'
 export const TWEET_ROOT_ATTR = 'data-tf-tweet-root'
 
 const CAPTURE_GUARD_EVENTS = ['click', 'pointerdown', 'mousedown', 'auxclick'] as const
 let bannerCaptureGuardInstalled = false
+const prehydrateExpandHandlers = new WeakMap<Element, () => void>()
 
 function handleBannerCaptureGuard(e: Event): void {
   const target = e.target instanceof Element ? e.target : null
   if (!target) return
+  const prehydrateRoot = target.closest<HTMLElement>(`[${AI_MODE_ATTR}="collapsed"][${PREHYDRATE_LABEL_ATTR}]`)
+  if (prehydrateRoot) {
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    if (e.type === 'click' && e instanceof MouseEvent) {
+      const rect = prehydrateRoot.getBoundingClientRect()
+      if (rect.width > 0 && e.clientX >= rect.right - 72) {
+        prehydrateExpandHandlers.get(prehydrateRoot)?.()
+      }
+    }
+    return
+  }
   const insideBanner = Boolean(target.closest(`[${AI_BANNER_ATTR}]`))
   const collapsedRoleLink = !insideBanner
     ? target
@@ -100,6 +115,48 @@ export const AI_DOM_STYLES = `
   }
   [${AI_MODE_ATTR}="collapsed"] > :not([${AI_BANNER_ATTR}]) {
     display: none !important;
+  }
+  /* Pre-hydration attribute-only collapse banner on New X SSR: renders the identical 1-line
+     collapsed row via CSS pseudo-elements without inserting a child DOM node into <article>
+     before React 19 finishes hydrating <Suspense>, preventing hydration mismatch remounts. */
+  [${AI_MODE_ATTR}="collapsed"][${PREHYDRATE_LABEL_ATTR}] {
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    gap: 12px !important;
+    padding-block: 10px !important;
+    padding-inline: var(--spacing-horizontal, 16px) !important;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif !important;
+    font-size: 13px !important;
+    line-height: 1.4 !important;
+    color: #52525b !important;
+    box-sizing: border-box !important;
+    user-select: none !important;
+  }
+  [${QUOTE_CARD_ATTR}][${AI_MODE_ATTR}="collapsed"][${PREHYDRATE_LABEL_ATTR}] {
+    padding: 10px 12px !important;
+  }
+  :root[${PAGE_THEME_ATTR}="dark"] [${AI_MODE_ATTR}="collapsed"][${PREHYDRATE_LABEL_ATTR}] {
+    color: #9ca3af !important;
+  }
+  [${AI_MODE_ATTR}="collapsed"][${PREHYDRATE_LABEL_ATTR}]::before {
+    content: attr(${PREHYDRATE_LABEL_ATTR});
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  [${AI_MODE_ATTR}="collapsed"][${PREHYDRATE_LABEL_ATTR}]::after {
+    content: attr(${PREHYDRATE_ACTION_ATTR});
+    color: #4f46e5;
+    font-weight: 500;
+    flex-shrink: 0;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  :root[${PAGE_THEME_ATTR}="dark"] [${AI_MODE_ATTR}="collapsed"][${PREHYDRATE_LABEL_ATTR}]::after {
+    color: #a5b4fc;
   }
   /* New X Relay top-level tweet wrapper when collapsed: strip outer px-horizontal/py-vertical padding,
      hover tint, pointer cursor, and non-article siblings (overlay link / facepile) so the collapse row
@@ -277,6 +334,11 @@ export interface CollapsedBannerOptions {
   badgeText: string
   username: string
   initialExpanded?: boolean
+  /**
+   * When true, collapses via attributes + CSS pseudo-elements without inserting a child
+   * `<div>` into `el`, preserving React 19 SSR hydration on un-hydrated `<article>` subtrees.
+   */
+  deferBannerDom?: boolean
   onToggleExpand?: (expanded: boolean) => void
   feedback?: {
     label: string
@@ -289,15 +351,19 @@ export interface ApplyAiActionOptions {
   username: string
   tweetText: string
   initialExpanded?: boolean
+  deferBannerDom?: boolean
   onToggleExpand?: (expanded: boolean) => void
   onNotTopic: () => void
 }
 
 export function clearAiAction(el: Element): void {
   const article = el as HTMLElement
-  if (!article.getAttribute(AI_MODE_ATTR)) return
+  prehydrateExpandHandlers.delete(article)
+  if (!article.getAttribute(AI_MODE_ATTR) && !article.hasAttribute(PREHYDRATE_LABEL_ATTR)) return
   article.removeAttribute(AI_MODE_ATTR)
   article.removeAttribute(AI_TOPIC_ATTR)
+  article.removeAttribute(PREHYDRATE_LABEL_ATTR)
+  article.removeAttribute(PREHYDRATE_ACTION_ATTR)
   const banner = article.querySelector(`:scope > [${AI_BANNER_ATTR}]`)
   if (banner) banner.remove()
 }
@@ -315,8 +381,13 @@ export function applyCollapsedBanner(el: Element, options: CollapsedBannerOption
   }
 
   const effectiveMode = options.initialExpanded ? 'expanded' : 'collapsed'
+  const useDeferredDom = Boolean(options.deferBannerDom) && effectiveMode === 'collapsed'
 
-  if (article.getAttribute(AI_TOPIC_ATTR) === options.key && article.getAttribute(AI_MODE_ATTR) === effectiveMode) {
+  if (
+    article.getAttribute(AI_TOPIC_ATTR) === options.key &&
+    article.getAttribute(AI_MODE_ATTR) === effectiveMode &&
+    useDeferredDom === article.hasAttribute(PREHYDRATE_LABEL_ATTR)
+  ) {
     return
   }
 
@@ -326,6 +397,22 @@ export function applyCollapsedBanner(el: Element, options: CollapsedBannerOption
 
   ensurePageThemeSync()
   ensureBannerCaptureGuard()
+
+  if (useDeferredDom) {
+    const mainText = options.badge ? options.badgeText : `Collapsed · ${options.badgeText}`
+    const fullLabel = [options.badge, mainText, options.username ? `from @${options.username}` : '']
+      .filter(Boolean)
+      .join(' · ')
+    article.setAttribute(PREHYDRATE_LABEL_ATTR, fullLabel)
+    article.setAttribute(PREHYDRATE_ACTION_ATTR, 'Show')
+    prehydrateExpandHandlers.set(article, () => {
+      if (!options.feedback) {
+        clearAiAction(article)
+      }
+      options.onToggleExpand?.(true)
+    })
+    return
+  }
   const banner = document.createElement('div')
   banner.setAttribute(AI_BANNER_ATTR, '')
   banner.setAttribute('translate', 'no')
@@ -445,6 +532,7 @@ export function applyAiAction(el: Element, decision: AiMatchDecision, options: A
     badgeText: `${decision.topicName} (${Math.round(decision.score * 100)}%)`,
     username: options.username,
     initialExpanded: options.initialExpanded,
+    deferBannerDom: options.deferBannerDom,
     onToggleExpand: options.onToggleExpand,
     feedback: {
       label: 'Wrong',

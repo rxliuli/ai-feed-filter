@@ -1308,4 +1308,252 @@ describe('twitter-filter Chrome MV3 extension E2E', () => {
     expect(ext.diagnostics.pageErrors).toEqual([])
     expect(ext.diagnostics.failedApiRequests).toEqual([])
   })
+
+  it('collapses un-hydrated New X SSR streaming replies immediately via x-web:graphql-request-stream without leaking bridge-ping timers', async () => {
+    ext = await launchExtension()
+    await installMockFilterServer(ext.context)
+
+    // Seed static collapse rule `user.blue_verified && tweet.is_reply` (action: mark) in extension IDB
+    const optionsPage = await ext.openOptions('rules')
+    await optionsPage.getByRole('button', { name: 'Add Rule' }).waitFor({ state: 'visible' })
+    await optionsPage.evaluate(async () => {
+      const req = indexedDB.open('twitter-filter')
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        req.onsuccess = () => resolve(req.result)
+        req.onerror = () => reject(req.error)
+      })
+      const tx = db.transaction(['rules', 'kv'], 'readwrite')
+      tx.objectStore('rules').put({
+        id: 'e2e-ssr-blue-replies',
+        platform: 'x',
+        name: 'Blue Verified Replies',
+        condition: 'user.blue_verified && tweet.is_reply',
+        action: 'mark',
+      })
+      const configsReq = tx.objectStore('kv').get('rule-configs')
+      const existing = await new Promise<Record<string, unknown>>((resolve) => {
+        configsReq.onsuccess = () => resolve((configsReq.result as Record<string, unknown>) || {})
+        configsReq.onerror = () => resolve({})
+      })
+      existing['e2e-ssr-blue-replies'] = { enabled: true }
+      tx.objectStore('kv').put(existing, 'rule-configs')
+      await new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve()
+        tx.onerror = () => reject(tx.error)
+      })
+      db.close()
+    })
+
+    const ssrStreamChunk = JSON.stringify([
+      {
+        kind: 1,
+        requestId: 3,
+        key: 'TweetDetail{}',
+        result: {
+          kind: 0,
+          value: {
+            data: {
+              threaded_conversation_with_injections_v2: {
+                instructions: [
+                  {
+                    entries: [
+                      {
+                        content: {
+                          itemContent: {
+                            tweet_results: {
+                              result: {
+                                __typename: 'Tweet',
+                                rest_id: '2138637288787861806',
+                                core: {
+                                  user_results: {
+                                    result: {
+                                      __typename: 'User',
+                                      rest_id: '121908437',
+                                      core: { name: '图拉鼎', screen_name: 'tualatrix' },
+                                      avatar: { image_url: 'https://pbs.twimg.com/focal.jpg' },
+                                      relationship_counts: { followers: 115056, following: 1486 },
+                                      verification: { is_blue_verified: true },
+                                    },
+                                  },
+                                },
+                                details: { full_text: 'Main focal post body' },
+                              },
+                            },
+                          },
+                        },
+                      },
+                      {
+                        content: {
+                          items: [
+                            {
+                              item: {
+                                itemContent: {
+                                  tweet_results: {
+                                    result: {
+                                      __typename: 'Tweet',
+                                      rest_id: '2138810175037562996',
+                                      core: {
+                                        user_results: {
+                                          result: {
+                                            __typename: 'User',
+                                            rest_id: '9001',
+                                            core: { name: 'C L', screen_name: 'Smateur' },
+                                            avatar: { image_url: 'https://pbs.twimg.com/r1.jpg' },
+                                            relationship_counts: { followers: 200, following: 80 },
+                                            verification: { is_blue_verified: true },
+                                          },
+                                        },
+                                      },
+                                      details: { full_text: 'Blue verified reply that must collapse before hydration' },
+                                      reply_to_results: { rest_id: '2138637288787861806' },
+                                    },
+                                  },
+                                },
+                              },
+                            },
+                          ],
+                        },
+                      },
+                      {
+                        content: {
+                          items: [
+                            {
+                              item: {
+                                itemContent: {
+                                  tweet_results: {
+                                    result: {
+                                      __typename: 'Tweet',
+                                      rest_id: '2138648127506891126',
+                                      core: {
+                                        user_results: {
+                                          result: {
+                                            __typename: 'User',
+                                            rest_id: '9002',
+                                            core: { name: 'Regular User', screen_name: 'yihao_wenzheng' },
+                                            avatar: { image_url: 'https://pbs.twimg.com/r2.jpg' },
+                                            relationship_counts: { followers: 120, following: 60 },
+                                            verification: { is_blue_verified: false },
+                                          },
+                                        },
+                                      },
+                                      details: { full_text: 'Non-blue reply stays visible' },
+                                      reply_to_results: { rest_id: '2138637288787861806' },
+                                    },
+                                  },
+                                },
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+    ]).replace(/</g, '\\u003c')
+
+    // Realistic New X SSR document: NO client GraphQL fetch and NO React hydration (__reactFiber absent)
+    const newXSsrHtml = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Post / X</title></head>
+<body>
+  <main>
+    <div tabindex="-1" data-navigation-stop="">
+      <article class="flex flex-col gap-1" id="focal-post">
+        <a href="/tualatrix">@tualatrix</a>
+        <div>Main focal post body</div>
+      </article>
+    </div>
+    <script type="application/json" id="gql-stream-1" data-graphql-request-stream="">${ssrStreamChunk}</script>
+    <script>
+      (() => {
+        const el = document.getElementById('gql-stream-1');
+        const payload = el ? el.textContent : null;
+        document.dispatchEvent(new CustomEvent('x-web:graphql-request-stream', { detail: payload, cancelable: true }));
+        el?.remove();
+      })();
+    </script>
+    <ul>
+      <li data-index="0">
+        <div role="link" data-href="/Smateur/status/2138810175037562996">
+          <article class="flex flex-col gap-1" id="reply-blue">
+            <a href="/Smateur">@Smateur</a>
+            <div id="reply-blue-body">Blue verified reply that must collapse before hydration</div>
+          </article>
+        </div>
+      </li>
+      <li data-index="1">
+        <div role="link" data-href="/yihao_wenzheng/status/2138648127506891126">
+          <article class="flex flex-col gap-1" id="reply-normal">
+            <a href="/yihao_wenzheng">@yihao_wenzheng</a>
+            <div>Non-blue reply stays visible</div>
+          </article>
+        </div>
+      </li>
+    </ul>
+  </main>
+</body>
+</html>`
+
+    await ext.context.route('https://x.com/tualatrix/status/2138637288787861806', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        body: newXSsrHtml,
+      }),
+    )
+
+    const xPage = await ext.context.newPage()
+    ext.attachPageDiagnostics(xPage)
+    await xPage.addInitScript(() => {
+      ;(window as any).__e2eBridgePingCount = 0
+      window.addEventListener('twitter-filter:bridge-ping', () => {
+        ;(window as any).__e2eBridgePingCount++
+      })
+    })
+
+    await xPage.goto('https://x.com/tualatrix/status/2138637288787861806', { waitUntil: 'domcontentloaded' })
+
+    // Un-hydrated SSR blue-verified reply collapses purely from SSR stream cache without __reactFiber
+    await xPage.waitForFunction(
+      () => document.querySelector('#reply-blue')?.getAttribute('data-tf-ai-mode') === 'collapsed',
+      { timeout: 5_000 },
+    )
+
+    const state = await xPage.evaluate(() => {
+      const focal = document.querySelector('#focal-post')!
+      const blue = document.querySelector('#reply-blue')!
+      const blueBody = document.querySelector('#reply-blue-body')!
+      const normal = document.querySelector('#reply-normal')!
+      return {
+        focalMode: focal.getAttribute('data-tf-ai-mode'),
+        focalTweetId: focal.getAttribute('data-tf-tweet-id'),
+        blueFiltered: blue.getAttribute('data-tf-filtered'),
+        blueMode: blue.getAttribute('data-tf-ai-mode'),
+        blueBodyDisplay: getComputedStyle(blueBody).display,
+        normalMode: normal.getAttribute('data-tf-ai-mode'),
+        pingAtReady: (window as any).__e2eBridgePingCount as number,
+      }
+    })
+
+    expect(state.focalTweetId).toBe('2138637288787861806')
+    expect(state.focalMode).toBeNull()
+    expect(state.blueFiltered).toBe('e2e-ssr-blue-replies')
+    expect(state.blueMode).toBe('collapsed')
+    expect(state.blueBodyDisplay).toBe('none')
+    expect(state.normalMode).toBeNull()
+
+    // Verify no 50ms bridge-ping setInterval leak continues firing after handshake
+    await xPage.waitForTimeout(300)
+    const pingAfterWait = await xPage.evaluate(() => (window as any).__e2eBridgePingCount as number)
+    expect(pingAfterWait).toBe(state.pingAtReady)
+
+    expect(ext.diagnostics.consoleErrors).toEqual([])
+    expect(ext.diagnostics.pageErrors).toEqual([])
+    expect(ext.diagnostics.failedApiRequests).toEqual([])
+  })
 })

@@ -34,6 +34,11 @@ function getReactFiber(el: Element): ReactFiberLike | null {
   return null
 }
 
+/** Check whether React has attached a fiber to a DOM element (i.e. SSR hydration completed on it) */
+export function hasReactFiber(el: Element): boolean {
+  return getReactFiber(el) !== null
+}
+
 function findRelayEnvironment(startFiber: ReactFiberLike): RelayEnvironmentLike | null {
   if (cachedRelayEnv) {
     try {

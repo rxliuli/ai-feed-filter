@@ -4,13 +4,17 @@ import {
   AI_BANNER_ATTR,
   AI_DOM_STYLES,
   AI_MODE_ATTR,
+  PREHYDRATE_ACTION_ATTR,
+  PREHYDRATE_LABEL_ATTR,
   PREVIEW_ATTR,
   QUOTE_CARD_ATTR,
   TWEET_ROOT_ATTR,
   applyAiAction,
+  applyCollapsedBanner,
 } from './dom'
 import { TweetDataCache, extractTweetFromDOM, findQuoteCardElements } from '@/lib/extract/tweet'
 import { decodeRelayTweetId } from '@/lib/extract/relay-store'
+import { BRIDGE_PING_EVENT, BRIDGE_READY_EVENT, waitForBridge } from '@/lib/event-message'
 
 describe('AI Twitter Filter DOM injection', () => {
   beforeEach(() => {
@@ -432,5 +436,210 @@ describe('findQuoteCardElements', () => {
       <div role="link" tabindex="0"><span>Media or link card</span></div>
     `
     expect(findQuoteCardElements(article)).toEqual([])
+  })
+})
+
+describe('New X SSR pre-hydration collapse, cache merging, and bridge handshake', () => {
+  beforeEach(() => {
+    document.body.innerHTML = ''
+  })
+
+  it('collapses via attributes + CSS pseudo-elements when deferBannerDom is true and upgrades cleanly once hydrated', () => {
+    const style = document.createElement('style')
+    style.textContent = AI_DOM_STYLES
+    document.body.appendChild(style)
+
+    const wrapper = document.createElement('div')
+    wrapper.setAttribute('role', 'link')
+    wrapper.setAttribute('data-href', '/Smateur/status/2138810175037562996')
+    wrapper.style.padding = '12px 16px'
+    wrapper.style.width = '420px'
+    wrapper.innerHTML = `
+      <article class="flex flex-col gap-1" id="ssr-reply" ${TWEET_ROOT_ATTR}="">
+        <div id="ssr-child-1">Header</div>
+        <div id="ssr-child-2" style="height:100px">SSR reply body</div>
+      </article>
+    `
+    document.body.appendChild(wrapper)
+
+    const article = wrapper.querySelector<HTMLElement>('#ssr-reply')!
+    const child1 = wrapper.querySelector<HTMLElement>('#ssr-child-1')!
+    const child2 = wrapper.querySelector<HTMLElement>('#ssr-child-2')!
+    const onToggleExpand = vi.fn()
+
+    // 1. Pre-hydration collapse: zero child elements added to <article>, SSR body hidden immediately
+    applyCollapsedBanner(article, {
+      key: 'rule:blue-replies',
+      badgeText: 'Blue Verified Replies',
+      username: 'Smateur',
+      deferBannerDom: true,
+      onToggleExpand,
+    })
+
+    expect(article.children).toHaveLength(2)
+    expect(article.querySelector(`[${AI_BANNER_ATTR}]`)).toBeNull()
+    expect(article.getAttribute(AI_MODE_ATTR)).toBe('collapsed')
+    expect(article.getAttribute(PREHYDRATE_LABEL_ATTR)).toBe('Collapsed · Blue Verified Replies · from @Smateur')
+    expect(article.getAttribute(PREHYDRATE_ACTION_ATTR)).toBe('Show')
+    expect(getComputedStyle(child1).display).toBe('none')
+    expect(getComputedStyle(child2).display).toBe('none')
+    const prehydrateHeight = Math.round(wrapper.getBoundingClientRect().height)
+    expect(prehydrateHeight).toBeGreaterThan(28)
+    expect(prehydrateHeight).toBeLessThan(46)
+
+    // 2. Post-hydration upgrade (deferBannerDom: false): swaps pseudo-banner to real DOM banner with zero height shift
+    applyCollapsedBanner(article, {
+      key: 'rule:blue-replies',
+      badgeText: 'Blue Verified Replies',
+      username: 'Smateur',
+      deferBannerDom: false,
+      onToggleExpand,
+    })
+
+    expect(article.hasAttribute(PREHYDRATE_LABEL_ATTR)).toBe(false)
+    expect(article.hasAttribute(PREHYDRATE_ACTION_ATTR)).toBe(false)
+    const banner = article.querySelector<HTMLElement>(`:scope > [${AI_BANNER_ATTR}]`)
+    expect(banner).not.toBeNull()
+    expect(Math.round(wrapper.getBoundingClientRect().height)).toBe(prehydrateHeight)
+
+    // 3. Also verify clicking the right-hand Show zone while still pre-hydrated expands & blocks parent link capture
+    applyCollapsedBanner(article, {
+      key: 'rule:blue-replies',
+      badgeText: 'Blue Verified Replies',
+      username: 'Smateur',
+      deferBannerDom: true,
+      onToggleExpand,
+    })
+    const parentCapture = vi.fn()
+    wrapper.addEventListener('click', parentCapture, true)
+    const rect = article.getBoundingClientRect()
+    article.dispatchEvent(
+      new MouseEvent('click', {
+        bubbles: true,
+        cancelable: true,
+        clientX: rect.right - 16,
+        clientY: rect.top + rect.height / 2,
+      }),
+    )
+    expect(parentCapture).not.toHaveBeenCalled()
+    expect(onToggleExpand).toHaveBeenCalledWith(true)
+    expect(article.getAttribute(AI_MODE_ATTR)).toBeNull()
+  })
+
+  it('preserves rich tweet & user fields in TweetDataCache when a sparse secondary fragment arrives', () => {
+    const cache = new TweetDataCache()
+    cache.addAll([
+      {
+        tweetId: '2138637288787861806',
+        text: 'Full focal tweet text from threaded_conversation_with_injections_v2',
+        userId: '121908437',
+        username: 'tualatrix',
+        displayName: '图拉鼎',
+        avatarUrl: 'https://pbs.twimg.com/a.jpg',
+        isBlueVerified: true,
+        isVerified: false,
+        followerCount: 115056,
+        followingCount: 1486,
+        statusesCount: 32000,
+        accountCreatedAt: '2010-03-11T00:00:00.000Z',
+        isFollowing: true,
+        isReply: true,
+        hasLinks: true,
+        hasMedia: false,
+        quotedTweet: {
+          tweetId: '999',
+          text: 'Quoted post',
+          username: 'quoted_user',
+          displayName: 'Quoted',
+          avatarUrl: null,
+          isBlueVerified: false,
+          isVerified: false,
+          isReply: false,
+          hasLinks: false,
+          hasMedia: false,
+        },
+      },
+      // Trailing sparse `data.tweet_result_by_rest_id` fragment in TweetDetail
+      {
+        tweetId: '2138637288787861806',
+        text: 'Full focal tweet text from threaded_conversation_with_injections_v2',
+        userId: '121908437',
+        username: 'tualatrix',
+        displayName: '图拉鼎',
+        avatarUrl: 'https://pbs.twimg.com/a.jpg',
+        isBlueVerified: true,
+        isVerified: false,
+        isFollowing: false,
+        isReply: false,
+        hasLinks: false,
+        hasMedia: false,
+      },
+    ])
+
+    const merged = cache.getByTweetId('2138637288787861806')!
+    expect(merged.isFollowing).toBe(true)
+    expect(merged.isReply).toBe(true)
+    expect(merged.followerCount).toBe(115056)
+    expect(merged.followingCount).toBe(1486)
+    expect(merged.statusesCount).toBe(32000)
+    expect(merged.quotedTweet?.tweetId).toBe('999')
+  })
+
+  it('resolves pre-hydration New X SSR focal <article> via /analytics link or pathname + author link', () => {
+    const prevUrl = location.pathname + location.search + location.hash
+    history.replaceState(null, '', '/tualatrix/status/2138637288787861806')
+    try {
+      const cache = new TweetDataCache()
+      cache.addAll([
+        {
+          tweetId: '2138637288787861806',
+          text: 'Focal post',
+          username: 'tualatrix',
+          displayName: '图拉鼎',
+          avatarUrl: null,
+          isBlueVerified: true,
+          isVerified: false,
+          isReply: false,
+          hasLinks: false,
+          hasMedia: false,
+        },
+      ])
+
+      // Case A: SSR focal article with /analytics link but no localized timestamp link yet
+      const focalWithAnalytics = document.createElement('article')
+      focalWithAnalytics.innerHTML = `
+        <a href="/tualatrix">@tualatrix</a>
+        <a href="/tualatrix/status/2138637288787861806/analytics">14K Views</a>
+      `
+      document.body.appendChild(focalWithAnalytics)
+      expect(extractTweetFromDOM(focalWithAnalytics, cache)?.tweetId).toBe('2138637288787861806')
+
+      // Case B: Early streamed SSR focal article with only author links (no /status/ link yet)
+      const focalEarlyStream = document.createElement('article')
+      focalEarlyStream.innerHTML = `<a href="/tualatrix">@tualatrix</a><div>Streaming focal body</div>`
+      document.body.appendChild(focalEarlyStream)
+      expect(extractTweetFromDOM(focalEarlyStream, cache)?.tweetId).toBe('2138637288787861806')
+    } finally {
+      history.replaceState(null, '', prevUrl)
+    }
+  })
+
+  it('does not leak a 50ms setInterval in waitForBridge when bridge responds synchronously to initial ping', async () => {
+    let pingCount = 0
+    const onPing = () => {
+      pingCount++
+      window.dispatchEvent(new CustomEvent(BRIDGE_READY_EVENT))
+    }
+    window.addEventListener(BRIDGE_PING_EVENT, onPing)
+    try {
+      await waitForBridge(1000)
+      expect(pingCount).toBe(1)
+
+      // Wait >3 interval ticks (180ms) and verify no leaked interval keeps firing BRIDGE_PING_EVENT
+      await new Promise((resolve) => setTimeout(resolve, 180))
+      expect(pingCount).toBe(1)
+    } finally {
+      window.removeEventListener(BRIDGE_PING_EVENT, onPing)
+    }
   })
 })

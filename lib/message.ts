@@ -44,6 +44,7 @@ export interface InitData {
   stats: FilterStats
   enabled: boolean
   aiConfig: AiContentConfig
+  legacyMigrated?: boolean
 }
 
 export interface ReportAiFeedbackInput {
