@@ -1,6 +1,6 @@
 {
   "name": "ai-feed-filter",
-  "version": "0.0.95",
+  "version": "0.1.0",
   "private": true,
   "description": "AI Feed Filter — cross-browser extension for AI topic filtering and custom feed rules",
   "type": "module",
