@@ -1,0 +1,56 @@
+name: AI Filter Sample (Missed / False Positive)
+description: Report a post that AI Topic Filtering missed or incorrectly filtered
+labels: ['ai-filter']
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Issue Type
+      options:
+        - Missed (False Negative — should have been filtered)
+        - Wrongly filtered (False Positive — should NOT have been filtered)
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - X (Twitter)
+        - Reddit
+        - Hacker News
+        - YouTube
+        - Bluesky
+        - Threads
+        - LinkedIn
+        - Substack
+    validations:
+      required: true
+  - type: dropdown
+    id: topic
+    attributes:
+      label: Preset Topic
+      options:
+        - AI Slop & Hype (ai_slop)
+        - Engagement Bait (engagement_bait)
+        - Politics (politics)
+        - Rage Bait (rage_bait)
+        - Crypto / Web3 (crypto)
+        - Spoilers (spoilers)
+        - Self Promo / Ads (self_promo)
+        - NSFW Bait (nsfw_bait)
+        - Custom Topic
+    validations:
+      required: true
+  - type: textarea
+    id: post_text
+    attributes:
+      label: Post / Reply Text
+      description: Paste the exact text of the post or reply (and optionally the parent/quoted post for context).
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Context / Screenshots (Optional)
+      description: Link, score shown in the banner, or why this should/shouldn't match.

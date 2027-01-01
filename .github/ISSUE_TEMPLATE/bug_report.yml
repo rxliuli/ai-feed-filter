@@ -1,0 +1,27 @@
+name: Bug Report
+description: Report a bug, broken site selector, or unexpected filtering behavior
+labels: ['bug']
+body:
+  - type: dropdown
+    id: browser
+    attributes:
+      label: Browser
+      options:
+        - Chrome / Chromium
+        - Edge
+        - Firefox
+        - Safari
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Extension Version
+      placeholder: e.g. 0.0.95
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Steps to reproduce, affected site/URL, and expected vs. actual behavior.
+    validations:
+      required: true
